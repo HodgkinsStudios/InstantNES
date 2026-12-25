@@ -8,7 +8,9 @@
 
 <p align="center"><strong>Created 100% using ChatGPT 6 Instant, under the direction of HodgkinsStudios.</strong></p>
 
-InstantNES pairs a reusable portable C11 emulation core with a lightweight native X11 desktop frontend. This is an experimental first release: accuracy and game compatibility are still being improved.
+**Project status: Technical demo / showcase.** This repository is retained as a technical showcase. For the actively maintained NES and Famicom emulator from HodgkinsStudios, see [CipherNES](https://github.com/HodgkinsStudios/CipherNES).
+
+InstantNES pairs a reusable portable C11 emulation core with a lightweight native X11 desktop frontend. This experimental release has limited accuracy and game compatibility.
 
 ## Features
 

@@ -10,9 +10,9 @@
 
 ## Overview
 
-InstantNES is an experimental Nintendo Entertainment System emulator combining a reusable C11 emulation core with a native X11 desktop frontend. The project focuses on cycle-level emulation and hardware behavior.
+**Project status: Technical demo / showcase.** This repository is retained as a technical showcase. For the actively maintained NES and Famicom emulator from HodgkinsStudios, see [CipherNES](https://github.com/HodgkinsStudios/CipherNES).
 
-**Project status:** Technical showcase. For the actively maintained NES and Famicom emulator from HodgkinsStudios, see [CipherNES](https://github.com/HodgkinsStudios/CipherNES).
+InstantNES is an experimental Nintendo Entertainment System emulator combining a reusable C11 emulation core with a native X11 desktop frontend. The project focuses on cycle-level emulation and hardware behavior.
 
 ## Features
 

@@ -39,6 +39,7 @@ IN_API const uint32_t *in_framebuffer(const in_system *s);
 IN_API void in_set_input(in_system *s,const in_input *input);
 IN_API int in_has_rom(const in_system *s);
 /* Side-effect-free PRG RAM inspection for external test harnesses. */
+IN_API uint8_t in_debug_peek_cpu_ram(const in_system *s,uint16_t address);
 IN_API uint8_t in_debug_peek_prg_ram(const in_system *s,uint16_t address);
 /* Drains generated mono PCM at approximately 44.1 kHz, signed 16-bit. */
 /* Mute only the PCM output; APU clocks, registers, IRQs and DMA continue normally. */

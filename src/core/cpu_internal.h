@@ -8,6 +8,12 @@ typedef enum in_bus_owner {
  IN_BUS_DMC_HALT, IN_BUS_DMC_FETCH, IN_BUS_OAM_HALT,
  IN_BUS_OAM_READ, IN_BUS_OAM_WRITE, IN_BUS_OWNER_COUNT
 } in_bus_owner;
+#ifdef IN_BUS_EVENT_TRACE
+/* Cycle index is zero-based; valid=0 denotes an unmodeled address/value. */
+typedef void (*in_bus_trace_fn)(void *,const in_system *,uint64_t,in_bus_owner,uint16_t,uint8_t,int);
+void in_set_bus_trace(in_bus_trace_fn fn,void *context);
+#endif
+typedef struct {uint8_t opcode,phase,cycles,value,carry;uint16_t base,address;} in_cpu_micro;
 struct in_system {
  uint8_t ram[2048],prg_ram[8192],prg[524288],chr[524288];
  size_t prg_size,chr_size;
@@ -39,7 +45,7 @@ struct in_system {
  uint16_t apu_dmc_bytes,apu_dmc_timer;uint32_t apu_frame_cycle;
  uint16_t apu_timer[4],apu_period[4],apu_lfsr,apu_dmc_address,apu_dmc_start;
  uint8_t apu_phase[4],apu_env_div[3],apu_env_decay[3],apu_env_start[3],apu_sweep_div[2],apu_sweep_reload[2];
- uint8_t apu_dmc_sample,apu_dmc_sample_full,apu_dmc_shift,apu_dmc_silence;
+ uint8_t apu_dmc_disable_delay,apu_dmc_load_puts,apu_dmc_sample,apu_dmc_sample_full,apu_dmc_shift,apu_dmc_silence;
  uint8_t apu_muted;uint8_t apu_cycle_parity;uint32_t apu_sample_accum;int16_t apu_audio[8192];uint16_t apu_audio_read,apu_audio_write;
  uint8_t dma_pending,dma_page,dmc_dma_pending,dmc_dma_busy;uint32_t dma_extra_cycles;uint8_t controller_strobe;uint16_t controller_shift[2];
  uint8_t ppu_ctrl,ppu_mask,ppu_status,ppu_oam_addr,ppu_oam[256];
@@ -53,6 +59,11 @@ struct in_system {
  uint8_t ppu_vram[4096],ppu_palette[32],ppu_read_buffer,ppu_latch,ppu_fine_x;
  uint16_t ppu_v,ppu_t;uint16_t ppu_dot,ppu_scanline;uint8_t ppu_odd_frame;
  uint32_t pixels[IN_WIDTH*IN_HEIGHT];uint8_t ppu_scroll_x,ppu_scroll_y;uint64_t frames;
+ in_cpu_micro cpu_cursor;
+ uint8_t cpu_request_prepared;
+ uint8_t oam_dma_phase,oam_dma_latch;
+ uint16_t oam_dma_index;
+ uint32_t oam_dma_sequence_cycles;
 };
 void in_clock_cpu_cycle(in_system *s);
 void in_clock_owned_cycle(in_system *s,in_bus_owner owner);
@@ -69,7 +80,15 @@ void in_ppu_register_write(in_system *s,uint16_t a,uint8_t v);
 void in_ppu_tick(in_system *s,uint32_t cpu_cycles);
 uint8_t in_bus_read(in_system *s,uint16_t address);
 void in_bus_write(in_system *s,uint16_t address,uint8_t value);
-in_result in_cpu_step(in_system *s,uint32_t *cycles);
+
+/* 0: more bus requests, 1: completed, -1: legacy or invalid phase. */
+int in_cpu_micro_resume(in_system *s,in_cpu_micro *m);
+int in_cpu_resume_request(in_system *s);
+void in_cpu_prepare_request(in_system *s);
+int in_cpu_request_is_write(const in_system *s);
+uint16_t in_cpu_request_address(const in_system *s);
+/* One scheduler request; DMA phases are individually resumable. 0=ongoing, 1=boundary, -1=unsupported. */
+int in_scheduler_cpu_request(in_system *s,uint32_t *cycles);
 uint8_t in_mapper_prg_read(in_system *s,uint16_t a);
 void in_mapper_write(in_system *s,uint16_t a,uint8_t v);
 uint8_t in_mapper_chr_read(in_system *s,uint16_t a);

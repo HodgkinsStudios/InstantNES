@@ -4,7 +4,7 @@
 
 <h1 align="center">InstantNES</h1>
 <p align="center"><strong>A portable C11 Nintendo Entertainment System emulator for Linux.</strong></p>
-<p align="center">Version 0.1 · First public release · Ubuntu / Linux X11</p>
+<p align="center">Version 0.1 · Development snapshot · Ubuntu / Linux X11</p>
 
 <p align="center"><strong>Created 100% using ChatGPT 6 Instant, under the direction of HodgkinsStudios.</strong></p>
 
@@ -24,12 +24,12 @@ InstantNES pairs a reusable portable C11 emulation core with a lightweight nativ
 ## AccuracyCoin results
 
 <p align="center">
-  <img src="screenshots/accuracycoin/final_results_91_of_147.png" alt="AccuracyCoin final results showing 91 of 147 tests passed" width="512">
+  <img src="screenshots/accuracycoin/final_results_101_of_147.png" alt="AccuracyCoin final results showing 101 of 147 tests passed" width="512">
 </p>
 
-<p align="center"><strong>91 / 147 passed · 61.9% · 56 not passing</strong></p>
+<p align="center"><strong>101 / 147 passed · 68.71% · 46 not passing</strong></p>
 
-The screenshot shows the completed AccuracyCoin test run against the release core. Testing used a headless harness; the ROM and harness are not distributed with this repository. This result is a test-suite baseline, **not** a guarantee of game compatibility or hardware-level accuracy.
+The screenshot shows the completed AccuracyCoin test run against the Pass 41 core. Two full headless runs produced identical results. All 11 native regression executables passed, including DMA bus tracing, snapshot replay and sprite-zero pixel composition. The AccuracyCoin ROM is not distributed with this repository; the headless runner is provided in `tools/`. This result is a test-suite baseline, **not** a guarantee of game compatibility or hardware-level accuracy.
 
 ## Build on Ubuntu
 
@@ -65,10 +65,11 @@ Open a ROM with **File → Open NES ROM**. Change bindings through **Config → 
 
 ```text
 InstantNES/
-├── .github/workflows/   # Linux build workflow
 ├── include/             # Public emulator API
 ├── src/core/            # Portable C11 emulation core
 ├── src/frontend/        # X11 frontend and audio
+├── tests/              # Native regression tests
+├── tools/              # Headless AccuracyCoin runner
 ├── screenshots/         # Project logo, icon, and AccuracyCoin result
 ├── CMakeLists.txt
 ├── LICENSE
@@ -77,7 +78,7 @@ InstantNES/
 
 ## Known limitations
 
-InstantNES is experimental. Some CPU/PPU/APU behaviors, cartridge configurations, and mapper features may be incomplete or inaccurate; not all games will work. Performance and fullscreen presentation can vary with the Linux desktop and graphics driver. The frontend targets X11; there is no GTK3 frontend or stretched fullscreen mode.
+InstantNES is experimental. Some CPU/PPU/APU behaviors, cartridge configurations, and mapper features may be incomplete or inaccurate; not all games will work. The cycle-level migration is incomplete. Save states use snapshot format v6; earlier formats are unsupported. Performance and fullscreen presentation can vary with the Linux desktop and graphics driver. The frontend targets X11; there is no GTK3 frontend or stretched fullscreen mode.
 
 ## Development, credits, and license
 

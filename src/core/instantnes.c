@@ -7,14 +7,39 @@
    CPU execution, PPU, APU, DMA, controllers and timing are explicit extension points.
    This scaffold intentionally does NOT claim to emulate games yet. */
 static uint16_t read16(in_system *s,uint16_t a);
+static uint8_t bus_read_raw(in_system *s,uint16_t a);
+/* Internal I/O decode remains enabled by the halted CPU address. */
+static uint8_t dmc_fetch_raw(in_system *s,uint16_t a){
+    uint8_t external=bus_read_raw(s,a);
+    uint16_t halted=in_cpu_request_address(s);
+    if(halted>=0x4000 && halted<=0x401f){
+        uint16_t alias=(uint16_t)(0x4000|(a&31));
+        if(alias==0x4015 || alias==0x4016 || alias==0x4017)
+            return bus_read_raw(s,alias);
+    }
+    return external;
+}
+/* Test-only observer, external to serialized machine state. */
+#ifdef IN_BUS_EVENT_TRACE
+static in_bus_trace_fn trace_fn;
+static void *trace_context;
+void in_set_bus_trace(in_bus_trace_fn fn,void *context){trace_fn=fn;trace_context=context;}
+#define TRACE(s,o,a,v,valid,c) do { if(trace_fn) trace_fn(trace_context,s,c,o,a,v,valid); } while(0)
+#else
+#define TRACE(s,o,a,v,valid,c) ((void)0)
+#endif
 /* The CPU, APU and PPU share one CPU-cycle clock domain. Bus accesses
    advance the peripherals at the access, not after the entire instruction. */
-void in_clock_owned_cycle(in_system *s,in_bus_owner owner){
+static void clock_owned_cycle_raw(in_system *s,in_bus_owner owner){
     s->last_bus_owner=owner;
     ++s->bus_owner_cycles[owner];
     in_ppu_tick(s,1);
     in_apu_tick(s,1);
     ++s->master_cpu_cycles;
+}
+void in_clock_owned_cycle(in_system *s,in_bus_owner owner){
+    if(owner==IN_BUS_CPU_IDLE || owner==IN_BUS_DMC_HALT || owner==IN_BUS_OAM_HALT) TRACE(s,owner,0,0,0,s->master_cpu_cycles);
+    clock_owned_cycle_raw(s,owner);
 }
 void in_clock_cpu_cycle(in_system *s){in_clock_owned_cycle(s,IN_BUS_CPU_IDLE);}
 void in_cpu_clock_finish(in_system *s,uint32_t cycles){
@@ -24,39 +49,37 @@ void in_cpu_clock_finish(in_system *s,uint32_t cycles){
     }
     s->cpu_bus_clock_active=0;
 }
-/* A DMC transfer is scheduled outside the APU tick to avoid recursive bus
-   clocks. The four-cycle read stall is an approximation until CPU micro-ops
-   expose read/write eligibility and exact DMA arbitration phases. */
-static void service_dmc_dma(in_system *s){
-    unsigned i;uint8_t sample;
-    if(!s->dmc_dma_pending || s->dmc_dma_busy || !s->apu_dmc_bytes)return;
-#ifdef IN_DMA_TRACE
-    { static unsigned count=0;
-      if(count++<120)fprintf(stderr,"DMC_DMA start cycle=%llu pc=%04x addr=%04x cpu_bus=%u oam_pending=%u\n",(unsigned long long)s->master_cpu_cycles,s->cpu.pc,s->apu_dmc_address,s->cpu_bus_clock_active,s->dma_pending);
+/* Halt, dummy, optional alignment, then fetch on the shared GET parity. */
+static void dmc_request(in_system *s){
+    if(!s->dmc_dma_busy)s->dmc_dma_busy=1;
+    if(s->dmc_dma_busy<3 || !(s->master_cpu_cycles&1u)){
+        if(!s->oam_dma_phase){
+            uint16_t address=in_cpu_request_address(s);
+            uint8_t value=bus_read_raw(s,address);
+            TRACE(s,IN_BUS_DMC_HALT,address,value,1,s->master_cpu_cycles);
+            clock_owned_cycle_raw(s,IN_BUS_DMC_HALT);
+        }else in_clock_owned_cycle(s,IN_BUS_DMC_HALT);
+        if(s->dmc_dma_busy&&s->dmc_dma_busy<3)++s->dmc_dma_busy;
+    }else{
+        uint8_t sample=dmc_fetch_raw(s,s->apu_dmc_address);
+        TRACE(s,IN_BUS_DMC_FETCH,s->apu_dmc_address,sample,1,s->master_cpu_cycles);
+        /* A granted GET retires before the end-of-cycle disable edge. */
+        in_dmc_dma_complete(s,sample);
+        in_clock_owned_cycle(s,IN_BUS_DMC_FETCH);
+        s->dmc_dma_busy=0;
+        /* A stolen GET leaves no OAM byte for the following PUT. */
+        if(s->oam_dma_phase==3)s->oam_dma_phase=2;
     }
-#endif
-    s->dmc_dma_busy=1;
-    for(i=0;i<3;i++){in_clock_owned_cycle(s,IN_BUS_DMC_HALT);s->dma_extra_cycles++;}
-    /* DMA owns this bus read: do not recursively charge a CPU access. */
-    { uint8_t was_active=s->cpu_bus_clock_active;
-      s->cpu_bus_clock_active=0;
-      sample=in_bus_read(s,s->apu_dmc_address);
-      s->cpu_bus_clock_active=was_active; }
-    in_clock_owned_cycle(s,IN_BUS_DMC_FETCH);s->dma_extra_cycles++;
-    in_dmc_dma_complete(s,sample);
-    s->dmc_dma_busy=0;
+    ++s->dma_extra_cycles;
 }
 static void clock_bus_access(in_system *s,int is_read){
     if(s->cpu_bus_clock_active){
-        /* A DMC halt is permitted at CPU read boundaries, not writes. */
-        if(is_read)service_dmc_dma(s);
         in_clock_owned_cycle(s,is_read?IN_BUS_CPU_READ:IN_BUS_CPU_WRITE);
         ++s->cpu_bus_clock_count;
     }
 }
-static uint8_t in_bus_read_impl(in_system *s,uint16_t a) {
-    uint8_t value;
-    clock_bus_access(s,1);
+/* Physical bus access: side effects apply, but no time is advanced. */
+static uint8_t bus_read_raw(in_system *s,uint16_t a) {
     if (a<0x2000) return s->cpu_open_bus=s->ram[a&0x7ff];
     if(a>=0x2000 && a<0x4000) return s->cpu_open_bus=in_ppu_register_read(s,a);
     /* $4015 is sourced inside the 2A03: its read value does not
@@ -89,14 +112,14 @@ static uint8_t in_bus_read_impl(in_system *s,uint16_t a) {
     return s->cpu_open_bus; /* undriven address retains CPU data bus */
 }
 static uint16_t read16(in_system *s,uint16_t a) {
-    return (uint16_t)(in_bus_read(s,a)|((uint16_t)in_bus_read(s,(uint16_t)(a+1))<<8));
+    uint16_t lo=in_bus_read(s,a);
+    return (uint16_t)(lo|((uint16_t)in_bus_read(s,(uint16_t)(a+1))<<8));
 }
-static void in_bus_write_impl(in_system *s,uint16_t a,uint8_t value) {
+static void bus_write_raw(in_system *s,uint16_t a,uint8_t value) {
 #ifdef IN_AC_TRACE
  static unsigned ac_writes=0;
  if(a>=0x2000 && a<0x4000 && ((a&7)==0 || (a&7)==1) && ac_writes++<300) fprintf(stderr,"AC_PPU_WRITE cycle=%llu addr=%04x val=%02x pc=%04x scan=%u dot=%u\n",(unsigned long long)s->master_cpu_cycles,a,value,s->cpu.pc,s->ppu_scanline,s->ppu_dot);
 #endif
-    clock_bus_access(s,0);
     s->cpu_open_bus=value;
     if(a<0x2000)s->ram[a&0x7ff]=value;
     if(s->mapper==5 && a>=0x5000 && a<=0x5fff)in_mmc5_write(s,a,value);
@@ -216,7 +239,8 @@ in_result in_load_file(in_system *s,const char *path) {
 in_result in_reset(in_system *s) {
     if(!s) return IN_ERR_ARGUMENT;
     if(!s->has_rom) return IN_ERR_FORMAT;
-    memset(s->ram,0,sizeof(s->ram));memset(s->prg_ram,0,sizeof(s->prg_ram));memset(&s->cpu,0,sizeof(s->cpu));
+    memset(s->ram,0,sizeof(s->ram));memset(s->prg_ram,0,sizeof(s->prg_ram));memset(&s->cpu,0,sizeof(s->cpu));s->cpu_cursor=(in_cpu_micro){0};
+    s->cpu_request_prepared=0;s->oam_dma_phase=s->oam_dma_latch=0;s->oam_dma_index=0;s->oam_dma_sequence_cycles=0;
     s->cpu.sp=0xfd;s->cpu.p=0x24;s->master_cpu_cycles=0;s->cpu_open_bus=0;in_apu_reset(s);
     /* Initialize mapper banking before reading the CPU reset vector. */
     s->nmi_pending=0;s->irq_line=0;s->dma_pending=0;s->dma_page=0;s->dmc_dma_pending=s->dmc_dma_busy=0;s->dma_extra_cycles=0;s->controller_strobe=0;
@@ -257,47 +281,78 @@ in_result in_reset(in_system *s) {
 }
 void in_request_nmi(in_system *s){if(s)s->nmi_pending=1;}
 void in_set_irq_line(in_system *s,int asserted){if(s)s->irq_line=asserted!=0;}
-in_result in_step_cpu(in_system *s,uint32_t *cycles) {
-    uint32_t used=0;
-    in_result r;
-    if(!s)return IN_ERR_ARGUMENT;
-    s->cpu_bus_clock_count=0;
-    s->dma_extra_cycles=0;
-    s->cpu_bus_clock_active=1;
-    r=in_cpu_step(s,&used);
-    if(r==IN_OK){
-        in_cpu_clock_finish(s,used);
-        if(s->dma_pending){
-#ifdef IN_DMA_TRACE
-            {static unsigned count=0;if(count++<120)fprintf(stderr,"OAM_DMA start cycle=%llu pc=%04x page=%02x dmc_pending=%u\n",(unsigned long long)s->master_cpu_cycles,s->cpu.pc,s->dma_page,s->dmc_dma_pending);}
-#endif
-            uint16_t base=(uint16_t)s->dma_page<<8;
-            unsigned i;
-            uint32_t stall=513u+(uint32_t)(s->master_cpu_cycles&1u);
-            s->dma_pending=0;
-            /* Halt/alignment phase followed by alternating read/write cycles.
-               Keep peripherals running on every stolen CPU cycle. */
-            in_clock_owned_cycle(s,IN_BUS_OAM_HALT);
-            if(stall==514)in_clock_owned_cycle(s,IN_BUS_OAM_HALT);
-            for(i=0;i<256;i++){
-                uint8_t value;
-                service_dmc_dma(s);
-                /* OAM DMA reads use the CPU bus without an extra implicit tick. */
-                { uint8_t was_active=s->cpu_bus_clock_active;
-                  s->cpu_bus_clock_active=0;
-                  value=in_bus_read(s,(uint16_t)(base+i));
-                  s->cpu_bus_clock_active=was_active; }
-                in_clock_owned_cycle(s,IN_BUS_OAM_READ);
-                s->ppu_oam[s->ppu_oam_addr++]=value;
-                in_clock_owned_cycle(s,IN_BUS_OAM_WRITE);
-            }
-            s->cpu.cycles+=stall;
-            used+=stall;
+/* OAM phases preserve the existing halt/alignment and DMC policy. */
+static int oam_request(in_system *s,uint32_t *cycles){
+    switch(s->oam_dma_phase){
+    case 1: case 2:
+        { uint16_t address=in_cpu_request_address(s);
+          uint8_t value=bus_read_raw(s,address);
+          TRACE(s,IN_BUS_OAM_HALT,address,value,1,s->master_cpu_cycles);
+          clock_owned_cycle_raw(s,IN_BUS_OAM_HALT); }
+        s->oam_dma_phase=(s->oam_dma_phase==1 && (s->master_cpu_cycles&1u)==0)?2:3;
+        break;
+    case 3: {
+        uint16_t address=(uint16_t)(((uint16_t)s->dma_page<<8)+s->oam_dma_index);
+        s->oam_dma_latch=bus_read_raw(s,address);
+        TRACE(s,IN_BUS_OAM_READ,address,s->oam_dma_latch,1,s->master_cpu_cycles);
+        in_clock_owned_cycle(s,IN_BUS_OAM_READ);s->oam_dma_phase=4;break;
+    }
+    case 4:
+        bus_write_raw(s,0x2004,s->oam_dma_latch);
+        TRACE(s,IN_BUS_OAM_WRITE,0x2004,s->oam_dma_latch,1,s->master_cpu_cycles);
+        in_clock_owned_cycle(s,IN_BUS_OAM_WRITE);
+        s->oam_dma_phase=++s->oam_dma_index==256?0:3;break;
+    }
+    ++s->cpu.cycles;++s->oam_dma_sequence_cycles;
+    if(s->oam_dma_phase)return 0;
+    s->cpu.cycles+=s->dma_extra_cycles;
+    if(cycles)*cycles=s->oam_dma_sequence_cycles+s->dma_extra_cycles;
+    s->oam_dma_sequence_cycles=0;s->dma_extra_cycles=0;return 1;
+}
+int in_scheduler_cpu_request(in_system *s,uint32_t *cycles){
+    if(cycles)*cycles=0;
+    if(!s || !s->has_rom)return -1;
+    if(s->oam_dma_phase){
+        /* DMC preparation shares OAM-owned cycles; only the sample GET
+           steals a transfer slot. A latched OAM byte must reach its PUT. */
+        if(!s->dmc_dma_busy && s->dmc_dma_pending && s->apu_dmc_bytes)
+            s->dmc_dma_busy=1;
+        if(s->dmc_dma_busy==3 && s->oam_dma_phase==3 && (s->master_cpu_cycles&1u)){
+            dmc_request(s);return 0;
         }
-    }else s->cpu_bus_clock_active=0;
-    if(r==IN_OK){s->cpu.cycles+=s->dma_extra_cycles;used+=s->dma_extra_cycles;}
+        if(s->dmc_dma_busy && s->dmc_dma_busy<3)++s->dmc_dma_busy;
+        return oam_request(s,cycles);
+    }
+    if(s->dmc_dma_busy){dmc_request(s);return 0;}
+    if(!s->cpu_bus_clock_active){
+        s->cpu_bus_clock_count=0;s->dma_extra_cycles=0;s->cpu_bus_clock_active=1;
+    }
+    if(!s->cpu_request_prepared){in_cpu_prepare_request(s);s->cpu_request_prepared=1;}
+    if(s->dmc_dma_pending && s->apu_dmc_bytes && !in_cpu_request_is_write(s)){
+        dmc_request(s);return 0;
+    }
+    int status=in_cpu_resume_request(s);
+    s->cpu_request_prepared=0;
+    if(status==0)return 0;
+    uint32_t used=s->cpu_cursor.cycles;
+    s->cpu_cursor=(in_cpu_micro){0};
+    if(status==1)in_cpu_clock_finish(s,used);
+    else {s->cpu.cycles++;used=1;s->cpu_bus_clock_active=0;}
+    if(status==1 && s->dma_pending){
+        s->dma_pending=0;s->oam_dma_phase=1;s->oam_dma_index=0;
+        s->oam_dma_sequence_cycles=used;return 0;
+    }
+    s->cpu.cycles+=s->dma_extra_cycles;used+=s->dma_extra_cycles;s->dma_extra_cycles=0;
     if(cycles)*cycles=used;
-    return r;
+    return status;
+}
+in_result in_step_cpu(in_system *s,uint32_t *cycles) {
+    if(cycles)*cycles=0;
+    if(!s)return IN_ERR_ARGUMENT;
+    if(!s->has_rom)return IN_ERR_FORMAT;
+    int status;
+    do{status=in_scheduler_cpu_request(s,cycles);}while(status==0);
+    return status==1?IN_OK:IN_ERR_UNSUPPORTED;
 }
 in_result in_run_frame(in_system *s) {
     if(!s) return IN_ERR_ARGUMENT;
@@ -329,33 +384,18 @@ in_mmc3_revision in_get_mmc3_revision(const in_system *s){
  return s?(in_mmc3_revision)s->mmc3_revision:IN_MMC3_REV_AUTO;
 }
 
-/* Diagnostic bus-event recorder. Sequence numbers are access order, NOT
-   certified 2A03 microcycle indices. Disabled in production builds. */
-#ifdef IN_BUS_EVENT_TRACE
-static unsigned long in_bus_event_seq;
-static unsigned in_bus_event_count;
-static void in_bus_event(in_system *s,char kind,uint16_t addr,uint8_t value){
-    unsigned long seq=++in_bus_event_seq;
-    if(s->cpu.pc>=0xaaf0 && s->cpu.pc<0xab20 && in_bus_event_count<600){
-        ++in_bus_event_count;
-        fprintf(stderr,"BUS_EVENT seq=%lu master=%llu pc=%04x kind=%c addr=%04x value=%02x active=%u dmc=%u oam=%u\n",
-          seq,(unsigned long long)s->master_cpu_cycles,s->cpu.pc,kind,addr,value,
-          s->cpu_bus_clock_active,s->dmc_dma_busy,s->dma_pending);
-    }
-}
-#endif
 uint8_t in_bus_read(in_system *s,uint16_t a){
-    uint8_t value=in_bus_read_impl(s,a);
-#ifdef IN_BUS_EVENT_TRACE
-    in_bus_event(s,'R',a,value);
-#endif
+    clock_bus_access(s,1);
+    uint8_t value=bus_read_raw(s,a);
+    if(s->cpu_bus_clock_active) TRACE(s,IN_BUS_CPU_READ,a,value,1,s->master_cpu_cycles-1);
     return value;
 }
 void in_bus_write(in_system *s,uint16_t a,uint8_t value){
-#ifdef IN_BUS_EVENT_TRACE
-    in_bus_event(s,'W',a,value);
-#endif
-    in_bus_write_impl(s,a,value);
+    /* The DMC rate latch is visible to a coincident timer reload. */
+    if(a==0x4010) s->apu_regs[0x10]=(uint8_t)((s->apu_regs[0x10]&0xf0)|(value&0x0f));
+    clock_bus_access(s,0);
+    bus_write_raw(s,a,value);
+    if(s->cpu_bus_clock_active) TRACE(s,IN_BUS_CPU_WRITE,a,value,1,s->master_cpu_cycles-1);
 }
 
 void in_set_mute(in_system *s,int muted){if(!s)return;s->apu_muted=muted!=0;if(s->apu_muted)s->apu_audio_read=s->apu_audio_write;}
@@ -379,7 +419,7 @@ in_result in_save_state(in_system *s,const char *path){
  if(!s->has_rom)return IN_ERR_FORMAT;
  size_t n=strlen(path);char *tmp=malloc(n+5);if(!tmp)return IN_ERR_MEMORY;
  memcpy(tmp,path,n);memcpy(tmp+n,".tmp",5);
- StateHeader header={{'I','N','S','T','S','A','V','E'},1,sizeof(*s),rom_identity(s),state_hash(s,sizeof(*s))};
+ StateHeader header={{'I','N','S','T','S','A','V','E'},6,sizeof(*s),rom_identity(s),state_hash(s,sizeof(*s))};
  FILE *f=fopen(tmp,"wb");if(!f){free(tmp);return IN_ERR_IO;}
  int ok=fwrite(&header,1,sizeof(header),f)==sizeof(header)&&fwrite(s,1,sizeof(*s),f)==sizeof(*s);
  if(fflush(f)!=0)ok=0;
@@ -394,10 +434,12 @@ in_result in_load_state(in_system *s,const char *path){
  StateHeader header;in_system *snapshot=malloc(sizeof(*s));
  if(!snapshot){fclose(f);return IN_ERR_MEMORY;}
  int ok=fread(&header,1,sizeof(header),f)==sizeof(header);
- if(ok)ok=memcmp(header.magic,"INSTSAVE",8)==0&&header.version==1&&header.size==sizeof(*s)&&header.rom_hash==rom_identity(s);
+ if(ok)ok=memcmp(header.magic,"INSTSAVE",8)==0&&header.version==6&&header.size==sizeof(*s)&&header.rom_hash==rom_identity(s);
  if(ok)ok=fread(snapshot,1,sizeof(*s),f)==sizeof(*s)&&fgetc(f)==EOF;
  if(fclose(f)!=0)ok=0;
  if(ok)ok=header.state_hash==state_hash(snapshot,sizeof(*snapshot))&&snapshot->has_rom&&snapshot->prg_size==s->prg_size&&snapshot->chr_size==s->chr_size&&rom_identity(snapshot)==header.rom_hash;
  if(ok){uint8_t mute=s->apu_muted;in_input input=s->input;memcpy(s,snapshot,sizeof(*s));s->apu_muted=mute;s->input=input;}
  free(snapshot);return ok?IN_OK:IN_ERR_FORMAT;
 }
+
+uint8_t in_debug_peek_cpu_ram(const in_system *s,uint16_t address){return s && address<0x2000?s->ram[address&0x7ff]:0;}
